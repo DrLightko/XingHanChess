@@ -19,6 +19,8 @@ var discovery_timer := 0.0
 var discovery_joining := false
 var galaxy_time := 0.0
 var redraw_accumulator := 0.0
+var cheat_sequence: Array[int] = []
+const CHEAT_CODE: Array[int] = [KEY_UP,KEY_UP,KEY_DOWN,KEY_DOWN,KEY_LEFT,KEY_RIGHT,KEY_LEFT,KEY_RIGHT,KEY_A,KEY_B]
 var unit_data: Dictionary = DATA.get_all_units()
 var name_edit: LineEdit
 var capacity_bar: ProgressBar
@@ -35,6 +37,11 @@ func _ready() -> void:
 func _input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
 		print("[操作輸入] 按鍵：%s" % OS.get_keycode_string(event.keycode))
+		cheat_sequence.append(int(event.keycode))
+		if cheat_sequence.size() > CHEAT_CODE.size(): cheat_sequence.pop_front()
+		if cheat_sequence == CHEAT_CODE:
+			Session.cheat_enabled = true
+			print("[作弊] 已啟用：下一場單機對戰兵力永久滿且可跨半場部署")
 	elif event is InputEventMouseButton and event.pressed:
 		print("[操作輸入] 鼠標按鍵%d，位置(%d, %d)" % [event.button_index, roundi(event.position.x), roundi(event.position.y)])
 
@@ -72,7 +79,6 @@ func _process(delta: float) -> void:
 
 func _draw() -> void:
 	draw_rect(Rect2(Vector2.ZERO, size), Color("#050a19"))
-	# 半透明星雲圓環緩慢飄入、淡出，再從另一側循環出現。
 	for i in range(6):
 		var phase := fposmod(galaxy_time * (0.035 + float(i % 3) * 0.008) + float(i) / 6.0, 1.0)
 		var x := lerpf(-90.0, size.x + 90.0, phase)
@@ -87,7 +93,6 @@ func _draw() -> void:
 		var pulse := 0.52 + 0.42 * sin(galaxy_time * (0.7 + float(i % 4) * 0.13) + i)
 		var radius := 1.0 + float(i % 4) * 0.48
 		draw_circle(Vector2(x, y), radius, Color(0.70, 0.83, 1.0, pulse))
-	# Three independently drifting comets, generated entirely in code.
 	for i in range(3):
 		var phase := fposmod(galaxy_time * (0.055 + i * 0.009) + i * 0.37, 1.0)
 		if phase < 0.23:
@@ -177,6 +182,7 @@ func _label(parent: Control, value: String, font_size: int = 18, color: Color = 
 	var l := Label.new()
 	l.text = value
 	l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER if centered else HORIZONTAL_ALIGNMENT_LEFT
+	l.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	l.add_theme_font_size_override("font_size", font_size)
 	l.add_theme_color_override("font_color", color)
 	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -225,9 +231,8 @@ func _show_home() -> void:
 	profile_buttons.alignment = BoxContainer.ALIGNMENT_CENTER
 	profile_buttons.add_theme_constant_override("separation", 12)
 	root.add_child(profile_buttons)
-	# 普通主界面按鈕為 430x64；兩個配置按鈕各佔一半，整行總寬仍為 430px。
-	_button(profile_buttons, "導出玩家配置", _show_export_dialog, Vector2(209, 64))
-	_button(profile_buttons, "導入玩家配置", _show_import_dialog, Vector2(209, 64))
+	_button(profile_buttons, "導出玩家資料", _show_export_dialog, Vector2(210, 64))
+	_button(profile_buttons, "導入玩家資料", _show_import_dialog, Vector2(210, 64))
 	_button(root, "退出遊戲", func(): get_tree().quit())
 
 func _deck_capacity(deck_index: int) -> int:
@@ -536,9 +541,22 @@ func _king_detail_text() -> String:
 	var key := str(Session.decks[deck_select].king)
 	var d: Dictionary = unit_data.get(key, unit_data["King"])
 	var effects: Array[String] = []
-	for effect_key in d.get("effects", {}):
-		effects.append(str(d.effects[effect_key].get("description", effect_key)))
-	return "王棋：%s  生命 %d  傷害 %d  移動 %d  移動費 %d  攻擊費 %d  占地 0\n效果：%s\n移動路徑：%s" % [d.get("king_name", d.name), d.hp, d.atk, d.move, d.move_cost, d.attack_cost, "；".join(PackedStringArray(effects)) if not effects.is_empty() else "無", str(d.get("pattern_desc", d.get("pattern", "一般移動")))]
+	for effect_key in d.get("effects", []):
+		var effect:Dictionary=DATA.get_effect(d,str(effect_key))
+		effects.append(str(effect.get("description",effect_key)))
+	return (
+		"王棋：%s  生命 %d  傷害 %d  移動 %d  移動費 %s  攻擊費 %s  占地 0\n效果：%s\n移動路徑：%s"
+		% [
+			d.get("king_name", d.name),
+			d.hp,
+			d.atk,
+			d.move,
+			DATA.format_cost(d.move_cost),
+			DATA.format_cost(d.attack_cost),
+			"；".join(PackedStringArray(effects)) if not effects.is_empty() else "無",
+			"Vector 落點：" + str(d.get("moves", []))
+		]
+	)
 
 func _swap_decks() -> void:
 	var temp: Dictionary = Session.decks[0].duplicate(true)
@@ -552,14 +570,27 @@ func _unit_detail_text() -> String:
 	if not unit_data.has(selected_unit):
 		return "選擇下方兵種查看詳細資料。"
 	var d: Dictionary = unit_data[selected_unit]
-	var basic := "%s   生命 %d   傷害 %d   移動 %d   部署費 %d   移動費 %d   攻擊費 %d   占地 %d" % [d.name, d.hp, d.atk, d.move, d.cost, d.move_cost, d.attack_cost, d.space]
+	var basic := (
+		"%s   生命 %d   傷害 %d   移動 %d   部署費 %s   移動費 %s   攻擊費 %s   占地 %d"
+		% [
+			d.name,
+			d.hp,
+			d.atk,
+			d.move,
+			DATA.format_cost(d.cost),
+			DATA.format_cost(d.move_cost),
+			DATA.format_cost(d.attack_cost),
+			d.space
+		]
+	)
 	if not detail_expanded:
 		return basic + "\n點擊兵種圖標即可查看完整效果與移動規則。"
 	var effect_descriptions: Array[String] = []
-	for effect_key in d.get("effects", {}):
-		effect_descriptions.append(str(d.effects[effect_key].get("description", effect_key)))
+	for effect_key in d.get("effects", []):
+		var effect:Dictionary=DATA.get_effect(d,str(effect_key))
+		effect_descriptions.append(str(effect.get("description",effect_key)))
 	var effects := "；".join(PackedStringArray(effect_descriptions)) if not effect_descriptions.is_empty() else "無"
-	var movement := str(d.get("pattern_desc", d.get("pattern", "一般移動")))
+	var movement := "Vector 落點：" + str(d.get("moves", []))
 	var damage := str(d.get("damage_name", d.get("damage_type", "物理")))
 	return basic + "\n效果：%s\n移動路徑：%s    傷害類型：%s    冷卻：%.1f 秒" % [effects, movement, damage, float(d.cool)]
 
@@ -589,7 +620,7 @@ func _glyph(key: String) -> String:
 		_: return "棋"
 
 func _start_single() -> void:
-	if not _deck_is_valid(0) or not _deck_is_valid(1):
+	if (not _deck_is_valid(0) or not _deck_is_valid(1)) and not Session.cheat_enabled:
 		_show_capacity_error("單機對戰需要兩套牌組都不超過 1000 占地。")
 		return
 	Session.mode = "single"
@@ -670,7 +701,6 @@ func _show_search() -> void:
 		push_warning("[LAN] UDP 監聽端口綁定失敗: %s" % bind_err)
 
 func _ensure_discovery_socket() -> bool:
-	# close() 後不可先呼叫 get_local_port()；先確認 socket 已綁定。
 	if not Session.udp.is_bound():
 		var bind_error := Session.udp.bind(0)
 		if bind_error != OK:
@@ -761,7 +791,7 @@ func _show_export_dialog() -> void:
 	var dialog := FileDialog.new()
 	dialog.file_mode = FileDialog.FILE_MODE_SAVE_FILE
 	dialog.access = FileDialog.ACCESS_FILESYSTEM
-	dialog.add_filter("*.json", "玩家配置 JSON")
+	dialog.add_filter("*.json", "玩家資料 JSON")
 	dialog.current_file = "xinghan_player_data.json"
 	dialog.file_selected.connect(func(path: String):
 		call_deferred("_finish_export", path, dialog)
@@ -773,7 +803,7 @@ func _show_import_dialog() -> void:
 	var dialog := FileDialog.new()
 	dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
 	dialog.access = FileDialog.ACCESS_FILESYSTEM
-	dialog.add_filter("*.json", "玩家配置 JSON")
+	dialog.add_filter("*.json", "玩家資料 JSON")
 	dialog.file_selected.connect(func(path: String):
 		call_deferred("_finish_import", path, dialog)
 	)
@@ -783,13 +813,13 @@ func _show_import_dialog() -> void:
 
 func _finish_export(path: String, dialog: FileDialog) -> void:
 	var ok := Session.export_profile(path)
-	print("[操作] 導出玩家配置：%s（%s）" % [path, "成功" if ok else "失敗"])
+	print("[操作] 導出玩家資料：%s（%s）" % [path, "成功" if ok else "失敗"])
 	if is_instance_valid(dialog):
 		dialog.queue_free()
 
 func _finish_import(path: String, dialog: FileDialog) -> void:
 	var ok := Session.import_profile(path)
-	print("[操作] 導入玩家配置：%s（%s）" % [path, "成功" if ok else "失敗"])
+	print("[操作] 導入玩家資料：%s（%s）" % [path, "成功" if ok else "失敗"])
 	if is_instance_valid(dialog):
 		dialog.queue_free()
 	if ok:
@@ -805,47 +835,48 @@ func _show_replays() -> void:
 	scroll.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
 	root.add_child(scroll)
 	var list := VBoxContainer.new()
+	list.custom_minimum_size = Vector2(660, 0)
+	list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	list.add_theme_constant_override("separation", 10)
 	scroll.add_child(list)
 	if replay_files.is_empty():
-		var empty_label := _label(list, "尚無對局記錄。單機與聯機對局結束後會自動保存。", 18)
+		var empty_panel := _make_panel(list, Vector2(680, 150))
+		empty_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		var empty_label := _label(empty_panel, "尚無對局記錄。\n完成一場對局後，記錄會自動保存至 player_data.json。", 20)
+		empty_label.custom_minimum_size = Vector2(640, 110)
+		empty_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		empty_label.size_flags_vertical = Control.SIZE_EXPAND_FILL
+		empty_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 		empty_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		empty_label.custom_minimum_size = Vector2(620, 48)
-	for path in replay_files:
-		var data = Session.read_json_file(path)
-		var count = data.get("events", []).size() if data is Dictionary else 0
-		var b := Button.new()
-		b.text = path.get_file() + "  ·  " + str(count) + " 條記錄"
-		b.custom_minimum_size = Vector2(620, 54)
-		b.pressed.connect(func():
-			print("[操作] 打開回放記錄：%s" % path.get_file())
-			_view_replay(path)
-		)
-		list.add_child(b)
-	_button(root, "返回主界面", _show_home)
-
-func _view_replay(path: String) -> void:
-	var f := FileAccess.open(path, FileAccess.READ)
-	if not f: return
-	var data = JSON.parse_string(f.get_as_text())
-	var lines := Label.new()
-	lines.text = "回放記錄：" + path.get_file() + "\n初始牌組：" + str(data.get("decks", [])) + "\n勝方：" + str(data.get("winner", -1)) + "\n\n"
-	for event in data.get("events", []):
-		lines.text += str(event.get("time", 0)) + "s  " + str(event.get("text", "")) + "\n"
-	_clear()
-	var root := _base("回 放 時 間 軸")
-	var scroll := ScrollContainer.new()
-	scroll.custom_minimum_size = Vector2(700, 780)
-	scroll.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-	root.add_child(scroll)
-	lines.custom_minimum_size.x = 660
-	lines.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	scroll.add_child(lines)
-	_button(root, "刪除此對局記錄", func():
-		if Session.delete_replay(path):
-			print("[操作] 刪除回放記錄：%s" % path.get_file())
+	for replay_id in replay_files:
+		var data:=Session.get_replay(replay_id)
+		var row:=HBoxContainer.new()
+		list.add_child(row)
+		var b:=Button.new()
+		b.text=str(data.get("date","對局"))+" · "+str(data.get("winner_name","未完成"))
+		b.custom_minimum_size=Vector2(500,54)
+		b.size_flags_horizontal=Control.SIZE_EXPAND_FILL
+		b.pressed.connect(func(): _view_replay(replay_id))
+		row.add_child(b)
+		var delete_button:=Button.new()
+		delete_button.text="刪除"
+		delete_button.custom_minimum_size=Vector2(100,54)
+		delete_button.pressed.connect(func():
+			Session.delete_replay(replay_id)
 			_show_replays()
-		else:
-			push_warning("刪除回放記錄失敗：" + path)
-	)
-	_button(root, "返回回放列表", _show_replays)
+		)
+		row.add_child(delete_button)
+	_button(root,"返回主界面",_show_home)
+
+func _view_replay(replay_id:String) -> void:
+	var data:=Session.get_replay(replay_id)
+	if data.is_empty():
+		push_warning("[回放] 找不到對局記錄")
+		return
+	var frames:Variant=data.get("timeline",[])
+	if not frames is Array or frames.is_empty():
+		push_warning("[回放] 這是舊版文字日誌，沒有完整棋盤狀態，無法作為真實對局回放。")
+		return
+	Session.active_replay=data
+	Session.mode="replay"
+	get_tree().change_scene_to_file("res://scenes/battle.tscn")

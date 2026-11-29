@@ -17,13 +17,8 @@ const ENERGY_REGEN := 0.35
 const START_ENERGY := 5.0
 const OCCUPANCY_MAX := 1000
 var escape_confirm := false
-
-# 個位數數值：cost 部署費、hp 生命、atk 傷害、move 移動距離、
-# move_cost 移動費、attack_cost 攻擊費、space 攜帶/占地費。
 const UnitData = preload("res://scripts/unit_data.gd")
 var UNIT_DATA: Dictionary = UnitData.get_all_units()
-
-# 紅藍雙方各自獨立的 8 個卡槽，可重複配置。
 var SIDE_LOADOUTS := {0: [], 1: []}
 var SIDE_LOADOUT_COUNTS := {0: [], 1: []}
 var SIDE_KING_CHOICES: Array = []
@@ -32,13 +27,20 @@ var attacker_shakes: Array[Dictionary] = []
 var replay_events: Array[Dictionary] = []
 var replay_clock := 0.0
 var replay_saved := false
+var replay_timeline: Array[Dictionary] = []
+var replay_record_accum := 0.0
+var replay_playback_time := 0.0
+var replay_playback_index := 0
+var replay_speed := 1.0
+var replay_is_viewer := false
 var snapshot_clock := 0.0
 var remote_input_lock := false
 var processing_remote_input := false
 
 var units: Array[Dictionary] = []
 var players: Array[Dictionary] = []
-# 鼠標與鍵盤共用每一方同一份選框、卡槽與棋子選擇狀態。
+var active_stat_effects: Array[Dictionary] = []
+var current_attack_source_id := -1
 var cursor_active: Array[bool] = [false, false]
 var cursor_cell: Array[Vector2i] = [Vector2i(3, 7), Vector2i(3, 1)]
 var selected_card: Array[int] = [-1, -1]
@@ -53,11 +55,18 @@ var board_rect := Rect2(BOARD_X, BOARD_Y, BOARD_W, BOARD_H)
 var status_tick := 0.0
 
 func _ready() -> void:
-	SIDE_LOADOUTS[0] = Session.decks[0].units.duplicate()
-	SIDE_LOADOUTS[1] = (Session.decks[1].units if Session.mode == "single" else Session.decks[0].units).duplicate()
-	SIDE_LOADOUT_COUNTS[0] = Session.decks[0].quantities.duplicate()
-	SIDE_LOADOUT_COUNTS[1] = (Session.decks[1].quantities if Session.mode == "single" else Session.decks[0].quantities).duplicate()
-	SIDE_KING_CHOICES = [str(Session.decks[0].king), str(Session.decks[1].king if Session.mode == "single" else Session.decks[0].king)]
+	# Battle data always uses one canonical shape: two indexed arrays, one per side.
+	SIDE_LOADOUTS[0] = Session.decks[0]["units"].duplicate()
+	SIDE_LOADOUTS[1] = (Session.decks[1]["units"] if Session.mode in ["single", "replay"] else Session.decks[0]["units"]).duplicate()
+	SIDE_LOADOUT_COUNTS[0] = Session.decks[0]["quantities"].duplicate()
+	SIDE_LOADOUT_COUNTS[1] = (Session.decks[1]["quantities"] if Session.mode in ["single", "replay"] else Session.decks[0]["quantities"]).duplicate()
+	SIDE_KING_CHOICES = [str(Session.decks[0]["king"]), str(Session.decks[1]["king"] if Session.mode in ["single", "replay"] else Session.decks[0]["king"])]
+	if Session.mode == "replay" and not _load_replay_deck_setup():
+		push_error("[回放] 回放牌組資料格式錯誤，無法開始播放。")
+		Session.mode = "single"
+		Session.active_replay.clear()
+		get_tree().change_scene_to_file("res://scenes/main.tscn")
+		return
 	for side in range(2):
 		var counts := {}
 		var cooldowns := {}
@@ -73,8 +82,10 @@ func _ready() -> void:
 			"counts": counts,
 			"cooldowns": cooldowns
 		})
-	_spawn_unit(0, str(Session.decks[0].king), Vector2i(3, 8))
-	_spawn_unit(1, str(Session.decks[1].king if Session.mode == "single" else Session.decks[0].king), Vector2i(3, 0))
+	if Session.cheat_enabled and Session.mode == "single":
+		for player in players: player["energy"] = ENERGY_MAX
+	_spawn_unit(0, SIDE_KING_CHOICES[0], Vector2i(3, 8))
+	_spawn_unit(1, SIDE_KING_CHOICES[1], Vector2i(3, 0))
 	if Session.mode == "lan_host":
 		print("[藍方] 牌組占地 %d/%d；等待紅方牌組同步。" % [_deck_occupancy(SIDE_LOADOUTS[0], SIDE_LOADOUT_COUNTS[0]), OCCUPANCY_MAX])
 	elif Session.mode == "lan_client":
@@ -83,8 +94,48 @@ func _ready() -> void:
 		print("[系統] 遊戲開始；藍方占地 %d/%d，紅方占地 %d/%d" % [_deck_occupancy(SIDE_LOADOUTS[0], SIDE_LOADOUT_COUNTS[0]), OCCUPANCY_MAX, _deck_occupancy(SIDE_LOADOUTS[1], SIDE_LOADOUT_COUNTS[1]), OCCUPANCY_MAX])
 	if Session.mode == "lan_client":
 		call_deferred("_send_player_name")
+	if Session.mode == "replay":
+		replay_is_viewer = true
+		var saved: Dictionary = Session.active_replay
+		var frames = saved.get("timeline", [])
+		for frame in frames:
+			if frame is Dictionary: replay_timeline.append(frame)
+		if not replay_timeline.is_empty():
+			_apply_replay_state(replay_timeline[0])
+	else:
+		_record_replay_frame()
 	queue_redraw()
+func _load_replay_deck_setup() -> bool:
+	var saved_decks: Variant = Session.active_replay.get("decks")
+	var saved_counts: Variant = Session.active_replay.get("deck_quantities")
+	var saved_kings: Variant = Session.active_replay.get("king_choices")
+	if not saved_decks is Array or saved_decks.size() != 2:
+		return false
+	if not saved_counts is Array or saved_counts.size() != 2:
+		return false
+	if not saved_kings is Array or saved_kings.size() != 2:
+		return false
+	for side in range(2):
+		if not saved_decks[side] is Array or saved_decks[side].size() != 8:
+			return false
+		if not saved_counts[side] is Array or saved_counts[side].size() != 8:
+			return false
+		SIDE_LOADOUTS[side] = saved_decks[side].duplicate()
+		SIDE_LOADOUT_COUNTS[side] = saved_counts[side].duplicate()
+		SIDE_KING_CHOICES[side] = str(saved_kings[side])
+	return true
+
 func _process(delta: float) -> void:
+	if replay_is_viewer:
+		if replay_timeline.size() > 1:
+			replay_playback_time += delta * replay_speed
+			while replay_playback_index + 1 < replay_timeline.size() and float(replay_timeline[replay_playback_index + 1].get("time", 0.0)) <= replay_playback_time:
+				replay_playback_index += 1
+				_apply_replay_state(replay_timeline[replay_playback_index])
+			if replay_playback_index >= replay_timeline.size() - 1:
+				replay_playback_time = float(replay_timeline[-1].get("time", replay_playback_time))
+		queue_redraw()
+		return
 	replay_clock += delta
 	_update_hit_feedback(delta)
 	if Session.mode == "lan_client":
@@ -100,23 +151,98 @@ func _process(delta: float) -> void:
 			status_tick = 0.0
 			_tick_status_effects()
 		for side in range(2):
-			players[side]["energy"] = minf(ENERGY_MAX, players[side]["energy"] + ENERGY_REGEN * delta)
+			if not Session.cheat_enabled or Session.mode != "single":
+				players[side]["energy"] = minf(ENERGY_MAX, players[side]["energy"] + ENERGY_REGEN * delta)
+			else:
+				players[side]["energy"] = ENERGY_MAX
 			for key in players[side]["cooldowns"].keys():
 				players[side]["cooldowns"][key] = maxf(0.0, players[side]["cooldowns"][key] - delta)
+	if not game_over and Session.mode != "lan_client":
+		replay_record_accum += delta
+		if replay_record_accum >= 0.1:
+			replay_record_accum = 0.0
+			_record_replay_frame()
+	queue_redraw()
+
+func _record_replay_frame() -> void:
+	if replay_is_viewer or Session.mode == "lan_client": return
+	var frame := _capture_replay_state()
+	frame["time"] = replay_clock
+	if replay_timeline.is_empty():
+		replay_timeline.append(frame)
+	else:
+		var last_time:=float(replay_timeline[-1].get("time",-1.0))
+		if replay_clock<=last_time: frame["time"]=last_time+0.08
+		replay_timeline.append(frame)
+
+func _capture_replay_state() -> Dictionary:
+	var packed_units:Array = []
+	for unit in units:
+		var item:=unit.duplicate(true)
+		var cell:Vector2i=item.get("cell",Vector2i.ZERO)
+		item["cell"]=[cell.x,cell.y]
+		packed_units.append(item)
+	var packed_players:Array = []
+	for player in players:
+		packed_players.append({
+			"energy": float(player.get("energy", 0.0)),
+			"counts": player.get("counts", {}).duplicate(true),
+			"cooldowns": player.get("cooldowns", {}).duplicate(true),
+			"name": str(player.get("name", "")),
+			"player_name": str(player.get("player_name", ""))
+		})
+	var packed_flashes:Array=[]
+	for flash in damage_flashes:
+		var item:=flash.duplicate(true)
+		var cell:Vector2i=item.get("cell",Vector2i.ZERO)
+		item["cell"]=[cell.x,cell.y]
+		packed_flashes.append(item)
+	return {
+		"units": packed_units,
+		"players": packed_players,
+		"active_stat_effects": active_stat_effects.duplicate(true),
+		"game_over": game_over,
+		"winner": winner,
+		"next_unit_id": next_unit_id,
+		"damage_flashes": packed_flashes,
+		"attacker_shakes": attacker_shakes.duplicate(true)
+	}
+
+func _apply_replay_state(frame:Dictionary) -> void:
+	units.clear()
+	active_stat_effects.clear()
+	for record in frame.get("active_stat_effects",[]):
+		if record is Dictionary: active_stat_effects.append(record.duplicate(true))
+	for raw in frame.get("units",[]):
+		if raw is Dictionary:
+			var item:Dictionary=raw.duplicate(true)
+			var cell=item.get("cell",[0,0])
+			if cell is Array and cell.size()>=2: item["cell"]=Vector2i(int(cell[0]),int(cell[1]))
+			units.append(item)
+	var incoming:Array=frame.get("players",[])
+	for side in range(mini(2,incoming.size())):
+		if incoming[side] is Dictionary:
+			players[side]["energy"]=float(incoming[side].get("energy",0.0))
+			players[side]["name"]=str(incoming[side].get("name",players[side]["name"]))
+			players[side]["player_name"]=str(incoming[side].get("player_name",players[side]["player_name"]))
+			players[side]["counts"]=incoming[side].get("counts",players[side]["counts"])
+			players[side]["cooldowns"]=incoming[side].get("cooldowns",players[side]["cooldowns"])
+	game_over=bool(frame.get("game_over",false))
+	winner=int(frame.get("winner",-1))
+	next_unit_id=int(frame.get("next_unit_id",next_unit_id))
+	damage_flashes.clear()
+	for flash in frame.get("damage_flashes",[]):
+		var item:Dictionary=flash.duplicate(true)
+		var cell=item.get("cell",[0,0])
+		if cell is Array and cell.size()>=2:item["cell"]=Vector2i(int(cell[0]),int(cell[1]))
+		damage_flashes.append(item)
+	attacker_shakes.clear()
+	for shake in frame.get("attacker_shakes",[]):attacker_shakes.append(shake)
 	queue_redraw()
 
 func _tick_status_effects() -> void:
 	for unit in units.duplicate():
-		var statuses: Dictionary = unit.get("statuses", {})
-		if int(statuses.get("poison", 0)) > 0:
-			unit["hp"] -= int(statuses.get("poison_damage", 1))
-			_flash_damage_cell(unit["cell"])
-			statuses["poison"] = int(statuses["poison"]) - 1
-			if unit["hp"] <= 0:
-				_unit_died(unit, 1 - int(unit["side"]))
-		if int(statuses.get("freeze", 0)) > 0:
-			statuses["freeze"] = int(statuses["freeze"]) - 1
-		unit["statuses"] = statuses
+		UnitData.tick_status_effects(unit,Callable(self,"_flash_damage_cell"),Callable(self,"_unit_died"))
 
 func _draw() -> void:
 	draw_rect(Rect2(Vector2.ZERO, VIEW_SIZE), Color("#101827"))
@@ -135,6 +261,14 @@ func _draw() -> void:
 		_draw_game_over()
 	if escape_confirm:
 		_draw_escape_confirm()
+	if replay_is_viewer:
+		var labels := ["0.5×","1×","2×","4×"]
+		var speeds := [0.5,1.0,2.0,4.0]
+		for i in range(4):
+			var r := Rect2(Vector2(808, 450 + i * 48.0), Vector2(84,42))
+			_round_rect(r, Color("#477cae") if is_equal_approx(replay_speed,speeds[i]) else Color("#26364b"), 8)
+			_text(labels[i], r.position + Vector2(17,27), 19, Color.WHITE)
+		_text("回放", Vector2(810, 435), 18, Color("#b8d8ff"))
 func _draw_energy_bar(side: int, rect: Rect2) -> void:
 	var p: Dictionary = players[side]
 	var col: Color = _side_color(side)
@@ -162,8 +296,7 @@ func _draw_hand(side: int, y: float) -> void:
 	var side_col: Color = _side_color(side)
 	for i in range(8):
 		var x := 100.0 + float(i % 4) * 177.5
-		@warning_ignore("integer_division")
-		var yy := y + float(i / 4) * 82.0
+		var yy := y + float(i >> 2) * 82.0
 		var rect := Rect2(x, yy, CARD_W, CARD_H)
 		var key: String = str(SIDE_LOADOUTS[side][i])
 		if key == "" or not UNIT_DATA.has(key):
@@ -171,16 +304,18 @@ func _draw_hand(side: int, y: float) -> void:
 			draw_rect(rect, side_col, false, 1.5)
 			_text("空卡槽", Vector2(x + 48, yy + 42), 16, Color("#778ba5"))
 			continue
-		var d: Dictionary = UNIT_DATA[key]
+		var d: Dictionary = _slot_display_data(side,key)
+		var deploy_cost:=_effective_deploy_cost(side,key)
 		var chosen := selected_card[side] == i
 		_round_rect(rect, Color("#405b76") if chosen else Color("#1c2a3e"), 10)
 		draw_rect(Rect2(x, yy, 6, CARD_H), side_col)
-		_text("%d" % d["cost"], Vector2(x + 12, yy + 24), 23, Color("#ffd77c"), true)
-		_text("♥%d  ⚔%d  ↗%d" % [d["hp"], d["atk"], d["move"]], Vector2(x + 58, yy + 20), 12, Color("#eef4ff"), true)
-		_text(str(d["name"]), Vector2(x + 12, yy + 45), 15, Color("#f1f5ff"), true)
-		_text("移%d  攻%d  佔%d" % [d["move_cost"], d["attack_cost"], d["space"]], Vector2(x + 12, yy + 64), 10, Color("#aebfd4"))
+		_text(UnitData.format_cost(deploy_cost), Vector2(x + 12, yy + 24), 23, Color("#ffd77c"), true)
+		_text("❤%d  ⚔%d  🚩%d" % [d["hp"], d["atk"], d["move"]], Vector2(x + 63, yy + 20), 15, Color("#eef4ff"), true)
+		_text(str(d["name"]), Vector2(x + 12, yy + 55), 22, Color("#f1f5ff"), true)
+		if _slot_has_modifier(side,key):
+			_text("◆",Vector2(x+145,yy+23),12,Color("#75e5a0"),true)
 		var remaining := _loadout_count(side, key) - int(players[side]["counts"][key])
-		_text("×%d" % maxi(0, remaining), Vector2(x + 137, yy + 64), 12, Color("#ffffff"), true)
+		_text("×%d" % maxi(0, remaining), Vector2(x + 145, yy + 64), 15, Color("#ffffff"), true)
 		var cd: float = players[side]["cooldowns"][key]
 		if cd > 0.0:
 			draw_rect(rect, Color(0.04, 0.07, 0.12, 0.38))
@@ -205,8 +340,11 @@ func _draw_board() -> void:
 		var flash_cell: Vector2i = flash.get("cell", Vector2i(-1, -1))
 		var ratio := clampf(float(flash.get("time", 0.0)) / 0.26, 0.0, 1.0)
 		if flash_cell.x >= 0 and flash_cell.x < COLS and flash_cell.y >= 0 and flash_cell.y < ROWS:
-			draw_rect(_cell_rect(_screen_cell(flash_cell)).grow(-2), Color(1.0, 0.12, 0.16, 0.48 * ratio), true)
-			draw_rect(_cell_rect(_screen_cell(flash_cell)).grow(-3), Color(1.0, 0.48, 0.48, 0.9 * ratio), false, 2.0)
+			var is_heal:=bool(flash.get("heal",false))
+			var fill:=Color(0.12,0.95,0.35,0.48*ratio) if is_heal else Color(1.0,0.12,0.16,0.48*ratio)
+			var edge:=Color(0.45,1.0,0.58,0.9*ratio) if is_heal else Color(1.0,0.48,0.48,0.9*ratio)
+			draw_rect(_cell_rect(_screen_cell(flash_cell)).grow(-2),fill,true)
+			draw_rect(_cell_rect(_screen_cell(flash_cell)).grow(-3),edge,false,2.0)
 	var sides_to_draw = [0, 1] if not _is_lan() else [_local_side()]
 	for side in sides_to_draw:
 		if not cursor_active[side]:
@@ -223,22 +361,21 @@ func _draw_reachable(unit: Dictionary, side_color: Color) -> void:
 			var screen_cell := Vector2i(x, y)
 			var logical_cell := _logical_cell(screen_cell)
 			# 可移動空格與可攻擊的敵方佔格都顯示同一種落點預覽。
-			var reachable := _in_range(unit, logical_cell)
-			if not reachable:
-				var occupant := _unit_at(logical_cell)
-				if not occupant.is_empty() and int(occupant["side"]) != int(unit["side"]):
-					reachable = _in_range(unit, logical_cell, true)
+			# 移動與攻擊共用同一套 Vector2i 落點；敵方佔格也會顯示。
+			var can_heal_ally:=_has_effect(unit,"heal")
+			var reachable := _in_range(unit, logical_cell, can_heal_ally, true)
 			if reachable:
-				draw_rect(_cell_rect(screen_cell).grow(-7), side_color, false, 1.5)
+				var occupant:=_unit_at(logical_cell)
+				var preview_color:=Color("#70e29b") if can_heal_ally and not occupant.is_empty() and int(occupant["side"])==int(unit["side"]) else side_color
+				draw_rect(_cell_rect(screen_cell).grow(-7), preview_color, false, 1.5)
 func _draw_units() -> void:
 	for u in units:
 		var shown_cell := _screen_cell(u["cell"])
 		var center := _cell_rect(shown_cell).get_center() + _unit_shake_offset(int(u["id"]))
-		var d: Dictionary = UNIT_DATA[u["type"]]
-		var col: Color = d["color"]
+		var d: Dictionary = _effective_unit_data(u,false)
+		var col: Color = UNIT_DATA[u["type"]]["color"]
 		var side_col: Color = _side_color(int(u["side"]))
 		draw_circle(center + Vector2(0, 4), 29, Color(0, 0, 0, 0.28))
-		# 內部顏色表示陣營，外框顏色表示兵種。
 		draw_circle(center, 26, side_col.darkened(0.22))
 		draw_circle(center, 21, side_col)
 		draw_arc(center, 25, 0, TAU, 36, col, 4.0)
@@ -247,20 +384,28 @@ func _draw_units() -> void:
 		var hp_rect := Rect2(center + Vector2(-24, 31), Vector2(48, 6))
 		_round_rect(hp_rect, Color("#101827"), 3)
 		_round_rect(Rect2(hp_rect.position, Vector2(hp_rect.size.x * ratio, 6)), Color("#70e29b"), 3)
+		var marker_records:=_modifier_records_for_unit(int(u["id"]))
+		if not marker_records.is_empty():
+			draw_arc(center,31.5,0.0,TAU,40,Color("#f2d36b"),2.5)
+			var marker_label:=str(marker_records[-1].get("label","數值修改"))
+			var marker_rect:=Rect2(center+Vector2(8,-34),Vector2(48,16))
+			_round_rect(marker_rect,Color("#5a4b25"),5)
+			_text(marker_label,marker_rect.position+Vector2(4,12),9,Color("#fff0b5"),true)
 func _draw_game_over() -> void:
 	draw_rect(Rect2(Vector2.ZERO, VIEW_SIZE), Color(0.02, 0.04, 0.08, 0.78))
 	_round_rect(Rect2(145, 700, 610, 300), Color("#263a52"), 22)
-	_text("GAME OVER", Vector2(330, 790), 34, Color("#ffffff"), true)
+	var panel_text_rect := Rect2(145, 0, 610, 300)
+	draw_string(ThemeDB.fallback_font, Vector2(panel_text_rect.position.x, 790), "GAME OVER", HORIZONTAL_ALIGNMENT_CENTER, panel_text_rect.size.x, 34, Color("#ffffff"))
 	var result_text := ""
 	var result_color := Color("#ffd36a")
 	if _is_lan():
 		result_text = "己方獲勝！" if winner == _local_side() else "敵方獲勝！"
 		result_color = _side_color(_local_side()) if winner == _local_side() else _side_color(1 - _local_side())
 	else:
-		result_text = "%s 獲勝！" % players[winner]["name"]
+		result_text = "%s 獲勝" % players[winner]["name"]
 		result_color = players[winner]["color"]
-	_text(result_text, Vector2(335, 865), 30, result_color, true)
-	_text("按 ESC 返回主界面", Vector2(350, 940), 18, Color("#c4d4e8"))
+	draw_string(ThemeDB.fallback_font, Vector2(panel_text_rect.position.x, 865), result_text, HORIZONTAL_ALIGNMENT_CENTER, panel_text_rect.size.x, 30, result_color)
+	draw_string(ThemeDB.fallback_font, Vector2(panel_text_rect.position.x, 940), "按 ESC 返回主界面", HORIZONTAL_ALIGNMENT_CENTER, panel_text_rect.size.x, 18, Color("#c4d4e8"))
 
 func _draw_escape_confirm() -> void:
 	draw_rect(Rect2(Vector2.ZERO, VIEW_SIZE), Color(0.01, 0.02, 0.05, 0.76))
@@ -269,6 +414,26 @@ func _draw_escape_confirm() -> void:
 	_text("返回將視為投降，對方直接獲勝。", Vector2(245, 715), 21, Color("#ffd98a"))
 	_text("再次按 ESC 或 Enter 確認 · 按 N 取消", Vector2(250, 785), 18, Color("#c4d4e8"))
 func _input(event: InputEvent) -> void:
+	if replay_is_viewer:
+		if event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
+			Session.mode = "single"
+			Session.active_replay = {}
+			# Consume ESC before changing scenes; this node may be freed by the
+			# scene transition, so never access its viewport afterwards.
+			var viewport := get_viewport()
+			if is_instance_valid(viewport):
+				viewport.set_input_as_handled()
+			get_tree().change_scene_to_file("res://scenes/main.tscn")
+			return
+		if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+			var speeds := [0.5, 1.0, 2.0, 4.0]
+			for i in range(4):
+				var r := Rect2(Vector2(808, 450 + i * 48.0), Vector2(84, 42))
+				if r.has_point(event.position):
+					replay_speed = speeds[i]
+					get_viewport().set_input_as_handled()
+					queue_redraw()
+		return
 	if event is InputEventKey and event.pressed and not event.echo:
 		print("[輸入] 按鍵：%s" % OS.get_keycode_string(event.keycode))
 	elif event is InputEventMouseButton and event.pressed:
@@ -276,6 +441,7 @@ func _input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_ESCAPE:
 		if game_over:
 			if _is_lan(): multiplayer.multiplayer_peer = null
+			if Session.mode == "single": Session.cheat_enabled = false
 			get_tree().change_scene_to_file("res://scenes/main.tscn")
 		elif escape_confirm:
 			_confirm_surrender()
@@ -368,8 +534,7 @@ func _handle_click(pos: Vector2) -> void:
 		for i in range(8):
 			if _is_lan() and (side == 1 or processing_remote_input):
 				continue
-			@warning_ignore("integer_division")
-			var card_rect := Rect2(100.0 + float(i % 4) * 177.5, _hand_y(side) + float(i / 4) * 82.0, CARD_W, CARD_H)
+			var card_rect := Rect2(100.0 + float(i % 4) * 177.5, _hand_y(side) + float(i >> 2) * 82.0, CARD_W, CARD_H)
 			if card_rect.has_point(pos):
 				if str(SIDE_LOADOUTS[side][i]) == "":
 					return
@@ -418,7 +583,6 @@ func _handle_click(pos: Vector2) -> void:
 			selected_unit[side] = -1
 			_log("取消選中棋子", side)
 		elif selected_unit[side] == -1 and selected_card[side] == -1 and occupant.is_empty():
-			# 同一空格再次點擊即隱藏選框；換格點擊則移動同一個選框。
 			if same_empty_click:
 				cursor_active[side] = false
 			_log("點擊空白格", side)
@@ -427,7 +591,6 @@ func _handle_click(pos: Vector2) -> void:
 		_last_mouse_cell = cell
 		_last_mouse_side = side
 	else:
-		# 棋盤外點擊只清除本次操作方的選擇。
 		var clear_side := (1 if processing_remote_input else 0) if _is_lan() else last_input_side
 		cursor_active[clear_side] = false
 		selected_card[clear_side] = -1
@@ -466,7 +629,10 @@ func _activate_cell(side: int, cell: Vector2i) -> void:
 			_move_unit(selected, cell)
 			selected_unit[side] = -1
 		elif occupant["side"] == side:
-			if occupant["id"] == selected_unit[side]:
+			if _has_effect(selected,"heal") and occupant["id"] != selected_unit[side] and _in_range(selected,cell,true,true):
+				_attack(selected,occupant)
+				selected_unit[side] = -1
+			elif occupant["id"] == selected_unit[side]:
 				selected_unit[side] = -1
 				_log("取消選中棋子", side)
 			else:
@@ -480,7 +646,6 @@ func _activate_cell(side: int, cell: Vector2i) -> void:
 		else:
 			_log("不能選擇敵方棋子", side)
 	elif selected_card[side] == -1:
-		# 空格只顯示共用選框，不產生額外點擊框。
 		pass
 	queue_redraw()
 
@@ -489,10 +654,10 @@ func _place_unit(side: int, slot: int, cell: Vector2i) -> void:
 	var key: String = str(SIDE_LOADOUTS[side][slot])
 	if key == "" or not UNIT_DATA.has(key): return
 	var d: Dictionary = UNIT_DATA[key]
-	if (side == 0 and cell.y <= RIVER_ROW) or (side == 1 and cell.y >= RIVER_ROW):
+	if ((side == 0 and cell.y <= RIVER_ROW) or (side == 1 and cell.y >= RIVER_ROW)) and not (Session.cheat_enabled and Session.mode == "single"):
 		_log("部署失敗：只能在己方半場部署")
 		return
-	if not _unit_at(cell).is_empty():
+	if not _unit_at(cell).is_empty() and not (Session.cheat_enabled and Session.mode == "single"):
 		_log("部署失敗：目標格已有棋子")
 		return
 	if players[side]["counts"][key] >= _loadout_count(side, key):
@@ -501,15 +666,17 @@ func _place_unit(side: int, slot: int, cell: Vector2i) -> void:
 	if players[side]["cooldowns"][key] > 0.0:
 		_log("部署失敗：該兵種仍在冷卻")
 		return
-	if players[side]["energy"] < d["cost"]:
+	var deploy_cost:=_effective_deploy_cost(side,key)
+	if players[side]["energy"] < deploy_cost and not (Session.cheat_enabled and Session.mode == "single"):
 		_log("部署失敗：兵力不足")
 		return
-	players[side]["energy"] -= d["cost"]
+	if not (Session.cheat_enabled and Session.mode == "single"):
+		players[side]["energy"] -= deploy_cost
 	players[side]["counts"][key] += 1
 	players[side]["cooldowns"][key] = d["cool"]
 	_spawn_unit(side, key, cell)
 	selected_card[side] = -1
-	_log("部署%s，消耗兵力%d" % [d["name"], d["cost"]], side)
+	_log("部署%s，消耗兵力%s" % [d["name"], UnitData.format_cost(deploy_cost)], side)
 
 func _spawn_unit(side: int, key: String, cell: Vector2i) -> void:
 	var d: Dictionary = UNIT_DATA[key]
@@ -518,87 +685,83 @@ func _spawn_unit(side: int, key: String, cell: Vector2i) -> void:
 
 func _move_unit(unit: Dictionary, target: Vector2i) -> void:
 	last_input_side = int(unit["side"])
-	if int(unit.get("statuses", {}).get("freeze", 0)) > 0:
-		_log("棋子被凍結，暫時無法移動", last_input_side)
-		return
-	if not _in_range(unit, target):
+	if not _in_range(unit, target, false, false):
 		_log("移動失敗：超出移動距離或不符合棋子走法")
 		return
-	var cost: int = UNIT_DATA[unit["type"]]["move_cost"]
+	var move_data:Dictionary=_effective_unit_data(unit,false)
+	var cost: float = float(move_data["move_cost"])
 	var side: int = unit["side"]
-	if players[side]["energy"] < cost:
-		_log("移動失敗：兵力不足，需要%d" % cost)
+	if players[side]["energy"] < cost and not (Session.cheat_enabled and Session.mode == "single"):
+		_log("移動失敗：兵力不足，需要%s" % cost)
 		return
-	players[side]["energy"] -= cost
+	if not (Session.cheat_enabled and Session.mode == "single"): players[side]["energy"] -= cost
 	unit["cell"] = target
 	unit["streak"] = 0
-	_log("%s移動，消耗兵力%d" % [UNIT_DATA[unit["type"]]["name"], cost])
+	_log("%s移動，消耗兵力%s" % [UNIT_DATA[unit["type"]]["name"], UnitData.format_cost(cost)])
 
 func _attack(attacker: Dictionary, target: Dictionary) -> void:
-	last_input_side = int(attacker["side"])
-	if int(attacker.get("statuses", {}).get("freeze", 0)) > 0:
-		_log("棋子被凍結，暫時無法攻擊", last_input_side)
-		return
-	if not _in_range(attacker, target["cell"], true):
-		_log("攻擊失敗：敵軍不在攻擊距離、走法或橋位範圍", last_input_side)
-		return
-	if _has_effect(target, "invisible") and not bool(target.get("revealed", false)):
-		_log("攻擊失敗：目標處於隱形狀態", last_input_side)
-		return
-	var cost: int = UNIT_DATA[attacker["type"]]["attack_cost"]
-	var side: int = attacker["side"]
-	if players[side]["energy"] < cost:
-		_log("攻擊失敗：兵力不足，需要%d" % cost, side)
-		return
-	players[side]["energy"] -= cost
-	var streak := int(attacker.get("streak", 0)) + 1
-	attacker["streak"] = streak
-	var attacker_data: Dictionary = UNIT_DATA[attacker["type"]]
-	var target_data: Dictionary = UNIT_DATA[target["type"]]
-	var attack_type := UnitData.get_attack_type(attacker_data)
-	var damage_result: Dictionary = UnitData.calculate_damage(
+	last_input_side=int(attacker["side"])
+	var attacker_data:Dictionary=_effective_unit_data(attacker,true)
+	var target_data:Dictionary=_effective_unit_data(target,false)
+	var is_ally:=int(attacker["side"])==int(target["side"])
+	var healing:=is_ally and UnitData.has_effect(attacker_data,"heal")
+	if is_ally and not healing:return
+	if not _in_range(attacker,target["cell"],healing,true):
+		_log("目標不在攻擊距離、走法或橋位範圍",last_input_side);return
+	var cost:=float(attacker_data["attack_cost"])
+	var side:=int(attacker["side"])
+	if players[side]["energy"]<cost and not (Session.cheat_enabled and Session.mode=="single"):
+		_log("攻擊失敗：兵力不足，需要%s"%cost,side);return
+	if not (Session.cheat_enabled and Session.mode=="single"):players[side]["energy"]-=cost
+	attacker["streak"]=int(attacker.get("streak",0))+1
+	if healing:
+		var recovered:=UnitData.apply_heal(attacker,target,int(target_data["hp"]))
+		_flash_heal_cell(target["cell"])
+		_shake_attacker(int(attacker["id"]))
+		_log("%s治療%s，恢復%d生命，消耗兵力%s"%[attacker_data["name"],target_data["name"],recovered,cost],side)
+		queue_redraw();return
+	current_attack_source_id=int(attacker["id"])
+	var damage_result:Dictionary=UnitData.calculate_damage(attacker_data,target_data,int(attacker["streak"]),int(target.get("shield",0)),int(target.get("hp",0)))
+	var damage:=int(damage_result["damage"])
+	var actual_damage:=int(damage_result["actual_damage"])
+	target["hp"]-=actual_damage
+	if actual_damage>0:
+		_flash_damage_cell(target["cell"]);_shake_attacker(int(attacker["id"]))
+	_log("%s攻擊%s，造成%d傷害，消耗兵力%s"%[attacker_data["name"],target_data["name"],actual_damage,cost],side)
+	var followed: bool = UnitData.execute_attack_effects(
+		attacker,
+		target,
 		attacker_data,
 		target_data,
-		streak,
-		_has_effect(attacker, "hell"),
-		int(target.get("shield", 0)),
-		_has_effect(target, "shield")
+		units,
+		actual_damage,
+		damage,
+		Callable(self, "_flash_damage_cell"),
+		Callable(self, "_unit_died"),
+		COLS,
+		ROWS,
+		RIVER_ROW
 	)
-	var damage: int = int(damage_result["damage"])
-	var actual_damage: int = int(damage_result["actual_damage"])
-	target["hp"] -= actual_damage
-	if actual_damage > 0:
-		_flash_damage_cell(target["cell"])
-		_shake_attacker(int(attacker["id"]))
-	_log("%s攻擊%s，造成%d傷害，消耗兵力%d" % [UNIT_DATA[attacker["type"]]["name"], UNIT_DATA[target["type"]]["name"], actual_damage, cost], side)
-	if attack_type == "effects" and _has_effect(attacker, "lifesteal") and actual_damage > 0:
-		attacker["hp"] = mini(int(UNIT_DATA[attacker["type"]]["hp"]), int(attacker["hp"]) + int(ceil(actual_damage * float(UnitData.get_effect(attacker_data, "lifesteal").get("ratio", 0.5)))))
-	if attack_type == "effects" and _has_effect(attacker, "poison"):
-		target["statuses"]["poison"] = int(UnitData.get_effect(attacker_data, "poison").get("turns", 2))
-		target["statuses"]["poison_damage"] = int(UnitData.get_effect(attacker_data, "poison").get("damage", 1))
-	if attack_type == "effects" and _has_effect(attacker, "freeze"):
-		target["statuses"]["freeze"] = int(UnitData.get_effect(attacker_data, "freeze").get("turns", 1))
-	if _has_effect(target, "reflect") and actual_damage > 0:
-		attacker["hp"] -= int(ceil(actual_damage * float(UnitData.get_effect(target_data, "reflect").get("ratio", 0.5))))
-		_flash_damage_cell(attacker["cell"])
-	if attack_type == "effects" and _has_effect(attacker, "heal"):
-		_heal_nearby(attacker)
-	if attack_type == "effects" and (_has_effect(attacker, "area") or _has_effect(attacker, "splash")):
-		_apply_splash(attacker, target, damage)
-	if attack_type == "effects" and _has_effect(attacker, "pierce"):
-		_apply_pierce(attacker, target, damage)
-	if attack_type == "effects" and _has_effect(attacker, "knockback"):
-		_knockback(target, attacker)
-	if attack_type == "effects" and _has_effect(attacker, "assassin_follow") and units.has(attacker) and int(attacker["hp"]) > 0:
-		_assassin_follow(attacker, target)
-	if target["hp"] <= 0:
-		_unit_died(target, side)
-	if attacker["hp"] <= 0 and units.has(attacker):
-		_unit_died(attacker, 1 - side)
+	# 受擊方的效果以受擊方作為施法者；之後恢復攻擊者身份，再執行攻擊方效果。
+	var attack_source_id:=current_attack_source_id
+	current_attack_source_id=int(target["id"])
+	_apply_stat_modifier_effects("on_attacked",target,attacker)
+	current_attack_source_id=attack_source_id
+	if units.has(attacker) and units.has(target):
+		_apply_stat_modifier_effects("on_attack",attacker,target)
+	if followed:
+		_log("%s發動背刺，移動至目標後方"%attacker_data["name"],side)
+	if units.has(target) and int(target["hp"])<=0:_unit_died(target,side)
+	if units.has(attacker) and int(attacker["hp"])<=0:_unit_died(attacker,1-side)
+	current_attack_source_id=-1
+	_record_replay_frame()
 	queue_redraw()
 
 func _flash_damage_cell(cell: Vector2i) -> void:
-	damage_flashes.append({"cell": cell, "time": 0.26})
+	damage_flashes.append({"cell": cell, "time": 0.26, "heal": false})
+
+func _flash_heal_cell(cell:Vector2i)->void:
+	damage_flashes.append({"cell":cell,"time":0.26,"heal":true})
 	if damage_flashes.size() > 24:
 		damage_flashes.pop_front()
 
@@ -630,120 +793,178 @@ func _has_effect(unit: Dictionary, effect_name: String) -> bool:
 	var data: Dictionary = UNIT_DATA.get(unit.get("type", ""), {})
 	return UnitData.get_effect(data, effect_name).size() > 0
 
-func _heal_nearby(source: Dictionary) -> void:
-	var effect := UnitData.get_effect(UNIT_DATA[source["type"]], "heal")
-	var radius := int(effect.get("radius", 1))
-	for ally in units:
-		if ally["side"] == source["side"] and maxi(absi(ally["cell"].x - source["cell"].x), absi(ally["cell"].y - source["cell"].y)) <= radius:
-			ally["hp"] = mini(int(UNIT_DATA[ally["type"]]["hp"]), int(ally["hp"]) + int(effect.get("value", 2)))
+func _effective_unit_data(unit:Dictionary,for_attack:bool=false)->Dictionary:
+	var base:Dictionary=UNIT_DATA.get(str(unit.get("type","")),{})
+	return UnitData.get_effective_unit_data(base,unit,active_stat_effects,for_attack)
 
-func _apply_splash(source: Dictionary, primary: Dictionary, damage: int) -> void:
-	var source_data: Dictionary = UNIT_DATA[source["type"]]
-	var effect := UnitData.get_effect(source_data, "splash")
-	if effect.is_empty(): effect = UnitData.get_effect(source_data, "area")
-	var radius := int(effect.get("radius", 1))
-	var ratio := float(effect.get("ratio", 0.5))
-	for other in units.duplicate():
-		if other["side"] != source["side"] and other["id"] != primary["id"] and not _has_effect(other, "invisible") and maxi(absi(other["cell"].x - primary["cell"].x), absi(other["cell"].y - primary["cell"].y)) <= radius:
-			other["hp"] -= int(ceil(damage * ratio))
-			_flash_damage_cell(other["cell"])
-			if other["hp"] <= 0:
-				_unit_died(other, int(source["side"]))
+func _effective_deploy_cost(side:int,unit_type:String)->float:
+	return UnitData.get_effective_deploy_cost(float(UNIT_DATA[unit_type].get("cost",0.0)),side,unit_type,active_stat_effects)
 
-func _apply_pierce(source: Dictionary, primary: Dictionary, damage: int) -> void:
-	var origin: Vector2i = source["cell"]
-	var target_cell: Vector2i = primary["cell"]
-	var direction := Vector2i(signi(target_cell.x - origin.x), signi(target_cell.y - origin.y))
-	var p := target_cell + direction
-	var hits := 0
-	var max_hits := int(UnitData.get_effect(UNIT_DATA[source["type"]], "pierce").get("targets", 2))
-	while p.x >= 0 and p.x < COLS and p.y >= 0 and p.y < ROWS and hits < max_hits:
-		var other := _unit_at(p)
-		if not other.is_empty():
-			if other["side"] != source["side"]:
-				other["hp"] -= damage
-				_flash_damage_cell(other["cell"])
-				hits += 1
-				if other["hp"] <= 0:
-					_unit_died(other, int(source["side"]))
-			else:
-				break
-		p += direction
+func _modifier_records_for_unit(unit_id:int)->Array[Dictionary]:
+	var result:Array[Dictionary]=[]
+	for record in active_stat_effects:
+		if int(record.get("caster_id",-2))==unit_id or int(record.get("recipient_id",-2))==unit_id:
+			result.append(record)
+	return result
 
-func _knockback(target: Dictionary, source: Dictionary) -> void:
-	var direction := Vector2i(signi(target["cell"].x - source["cell"].x), signi(target["cell"].y - source["cell"].y))
-	var distance := int(UnitData.get_effect(UNIT_DATA[source["type"]], "knockback").get("distance", 1))
-	var destination: Vector2i = target["cell"] + direction * distance
-	var same_bank = (target["cell"].y < RIVER_ROW) == (destination.y < RIVER_ROW)
-	var king_cannot_cross = bool(UNIT_DATA[target["type"]].get("is_king", false)) and not same_bank
-	if destination.x >= 0 and destination.x < COLS and destination.y >= 0 and destination.y < ROWS and destination.y != RIVER_ROW and not king_cannot_cross and _unit_at(destination).is_empty():
-		target["cell"] = destination
+func _slot_has_modifier(side:int,unit_type:String)->bool:
+	for record in active_stat_effects:
+		if (int(record.get("deploy_side",-1))==side and str(record.get("deploy_type",""))==unit_type) or (int(record.get("recipient_side",-1))==side and str(record.get("recipient_type",""))==unit_type):
+			return true
+	return false
 
-func _unit_died(target: Dictionary, killer_side: int) -> void:
-	for side in range(2):
-		if selected_unit[side] == int(target["id"]):
-			selected_unit[side] = -1
-	var dead_type: String = target["type"]
-	var dead_side: int = target["side"]
-	var is_king := bool(UNIT_DATA[dead_type].get("is_king", false))
-	if _has_effect(target, "death_rattle"):
-		for nearby in units.duplicate():
-			if nearby["side"] != dead_side and maxi(absi(nearby["cell"].x - target["cell"].x), absi(nearby["cell"].y - target["cell"].y)) <= int(UnitData.get_effect(UNIT_DATA[dead_type], "death_rattle").get("radius", 1)):
-				nearby["hp"] -= int(UnitData.get_effect(UNIT_DATA[dead_type], "death_rattle").get("damage", 2))
-				_flash_damage_cell(nearby["cell"])
-				if nearby["hp"] <= 0:
-					_unit_died(nearby, killer_side)
-	var dead_cell: Vector2i = target["cell"]
-	units.erase(target)
-	if is_king:
-		game_over = true
-		winner = killer_side
-		_log("王棋被擊敗，%s獲勝" % players[winner]["name"], killer_side)
-	else:
-		players[dead_side]["counts"][dead_type] = maxi(0, players[dead_side]["counts"][dead_type] - 1)
-		_log("%s棋子被消滅" % UNIT_DATA[dead_type]["name"], killer_side)
-		# 召喚僅在擊敗敵軍時觸發，且只使用預設兵種，不改動原卡槽。
-		var summoned_type := ""
-		for candidate in units:
-			if candidate["side"] == killer_side and _has_effect(candidate, "summon"):
-				summoned_type = str(UnitData.get_effect(UNIT_DATA[candidate["type"]], "summon").get("unit", "Pawn"))
-				break
-		if summoned_type != "" and UNIT_DATA.has(summoned_type) and not bool(UNIT_DATA[summoned_type].get("is_king", false)) and _unit_at(dead_cell).is_empty():
-			if players[killer_side]["counts"].has(summoned_type):
-				players[killer_side]["counts"][summoned_type] += 1
-			_spawn_unit(killer_side, summoned_type, dead_cell)
+func _slot_display_data(side:int,unit_type:String)->Dictionary:
+	# 卡槽顯示該兵種最近一次實際被修改的存活棋子屬性。
+	for index in range(active_stat_effects.size()-1,-1,-1):
+		var record:Dictionary=active_stat_effects[index]
+		if int(record.get("recipient_side",-1))!=side or str(record.get("recipient_type",""))!=unit_type:
+			continue
+		var record_mods:Dictionary=record.get("unit_mods",{})
+		if record_mods.is_empty():
+			continue
+		var modified_unit:=_get_unit(int(record.get("recipient_id",-1)))
+		if not modified_unit.is_empty():
+			return _effective_unit_data(modified_unit,true)
+	return UNIT_DATA[unit_type]
 
-func _assassin_follow(attacker: Dictionary, target: Dictionary) -> void:
-	# 攻擊完成後，沿「刺客 -> 目標」方向再前進一格，落在目標身後。
-	var direction := Vector2i(signi(target["cell"].x - attacker["cell"].x), signi(target["cell"].y - attacker["cell"].y))
-	if direction == Vector2i.ZERO:
-		return
-	var destination: Vector2i = target["cell"] + direction * int(UnitData.get_effect(UNIT_DATA[attacker["type"]], "assassin_follow").get("distance", 1))
-	if destination.x < 0 or destination.x >= COLS or destination.y < 0 or destination.y >= ROWS or destination.y == RIVER_ROW:
-		return
-	if not _unit_at(destination).is_empty():
-		return
-	if bool(UNIT_DATA[attacker["type"]].get("is_king", false)) and ((attacker["cell"].y < RIVER_ROW) != (destination.y < RIVER_ROW)):
-		return
-	attacker["cell"] = destination
-	_log("%s發動背刺，移動至目標後方" % UNIT_DATA[attacker["type"]]["name"], int(attacker["side"]))
+func _apply_stat_modifier_effects(trigger:String,caster:Dictionary,other:Dictionary)->void:
+	UnitData.execute_stat_modifier_effects(
+		trigger,
+		caster,
+		other,
+		units,
+		active_stat_effects,
+		Callable(self, "_unit_died"),
+		Callable(self, "_flash_damage_cell"),
+		Callable(self, "_shake_attacker")
+	)
 	queue_redraw()
 
-func _in_range(unit: Dictionary, target: Vector2i, allow_occupied: bool = false) -> bool:
-	var data: Dictionary = UNIT_DATA[unit["type"]]
+func _unit_died(target: Dictionary, killer_side: int) -> void:
+	if not units.has(target):
+		return
+
+	var dead_id := int(target.get("id", -1))
+	var dead_type := str(target.get("type", ""))
+	var dead_side := int(target.get("side", -1))
+	var dead_cell: Vector2i = target.get("cell", Vector2i.ZERO)
+	var is_king := bool(UNIT_DATA.get(dead_type, {}).get("is_king", false))
+
+	# The defeated king's own side is authoritative. Do not derive the winner
+	# from the damage source: poison, reflection and chained death effects can
+	# carry an indirect or stale killer_side value.
+	if is_king and not game_over:
+		game_over = true
+		winner = 1 - dead_side
+
+	UnitData.clear_stat_modifier_effects_for_death(dead_id, units, active_stat_effects)
+
+	for side in range(2):
+		if selected_unit[side] == dead_id:
+			selected_unit[side] = -1
+
+	# Remove the unit before running its death effect. This prevents nested
+	# death callbacks from seeing or processing the same already-dead unit.
+	units.erase(target)
+
+	# A death-rattle belongs to the defeated unit's side, not to the unit that
+	# originally caused its death.
+	UnitData.apply_death_rattle(
+		target,
+		dead_side,
+		units,
+		Callable(self, "_unit_died"),
+		dead_side,
+		Callable(self, "_flash_damage_cell")
+	)
+
+	if current_attack_source_id >= 0 and killer_side in [0, 1]:
+		var killer := _get_unit(current_attack_source_id)
+		if not killer.is_empty() and int(killer["side"]) == killer_side:
+			_apply_stat_modifier_effects("on_kill", killer, target)
+
+	if is_king:
+		_log("王棋被擊敗，%s獲勝" % players[winner]["name"], winner)
+		return
+
+	if dead_side in [0, 1] and players[dead_side]["counts"].has(dead_type):
+		players[dead_side]["counts"][dead_type] = maxi(
+			0,
+			int(players[dead_side]["counts"][dead_type]) - 1
+		)
+
+	_log("%s棋子被消滅" % UNIT_DATA.get(dead_type, {}).get("name", dead_type), killer_side)
+
+	# Do not create new units after the match has already ended.
+	# Summoning only occurs for a valid enemy killer and uses the default unit.
+	if game_over or killer_side not in [0, 1] or killer_side == dead_side:
+		return
+
+	var summoned_type := UnitData.find_summon_type(killer_side, units)
+	if (
+		summoned_type != ""
+		and UNIT_DATA.has(summoned_type)
+		and not bool(UNIT_DATA[summoned_type].get("is_king", false))
+		and _unit_at(dead_cell).is_empty()
+	):
+		if players[killer_side]["counts"].has(summoned_type):
+			players[killer_side]["counts"][summoned_type] += 1
+		_spawn_unit(killer_side, summoned_type, dead_cell)
+
+func _in_range(unit: Dictionary, target: Vector2i, allow_friendly:bool=false, for_attack:bool=false) -> bool:
+	var data: Dictionary = _effective_unit_data(unit,for_attack)
 	var occupant := _unit_at(target)
 	var occupant_side := int(occupant["side"]) if not occupant.is_empty() else -1
-	return UnitData.can_move(data, unit["cell"], target, int(unit["side"]), RIVER_ROW, COLS, ROWS, allow_occupied, occupant_side, Callable(self, "_path_clear"))
+	if allow_friendly and not occupant.is_empty() and occupant_side==int(unit["side"]): occupant_side=-1
+	var checker:=Callable(self,"_path_clear")
+	if _has_effect(unit,"pierce") or _has_effect(unit,"splash"):
+		checker=Callable(self,"_path_clear_for_pierce").bind(int(unit["side"]))
+	return UnitData.can_move(data, unit["cell"], target, int(unit["side"]), RIVER_ROW, COLS, ROWS, occupant_side, checker)
 
-func _path_clear(from: Vector2i, to: Vector2i) -> bool:
-	var dx := signi(to.x - from.x)
-	var dy := signi(to.y - from.y)
-	var p := from + Vector2i(dx, dy)
-	while p != to:
-		if not _unit_at(p).is_empty():
+func _path_clear_for_pierce(from: Vector2i, to: Vector2i, moves: Array, side: int) -> bool:
+	var offset := to - from
+	var divisor := _gcd(absi(offset.x), absi(offset.y))
+	if divisor <= 1:
+		return true
+	var step := Vector2i(int(float(offset.x) / float(divisor)), int(float(offset.y) / float(divisor)))
+	for distance in range(1, divisor):
+		var intermediate_offset := step * distance
+		# Only inspect cells that belong to this unit's actual movement ray.
+		if not moves.has(intermediate_offset):
 			return false
-		p += Vector2i(dx, dy)
+		var blocker := _unit_at(from + intermediate_offset)
+		# Pierce passes through enemy units, but allied units still block the shot.
+		if not blocker.is_empty() and int(blocker["side"]) == side:
+			return false
 	return true
+
+func _path_clear(from: Vector2i, to: Vector2i, moves: Array) -> bool:
+	var offset := to - from
+	var ax := absi(offset.x)
+	var ay := absi(offset.y)
+	var divisor := _gcd(ax, ay)
+	if divisor > 1:
+		var step := Vector2i(int(float(offset.x) / float(divisor)), int(float(offset.y) / float(divisor)))
+		for i in range(1, divisor):
+			var intermediate_offset := step * i
+			if moves.has(intermediate_offset) and not _unit_at(from + intermediate_offset).is_empty():
+				return false
+	elif maxi(ax, ay) > 1:
+		# 馬步等非直線落點：若落點表中包含其「長軸第一格」，該格就是蹬腿格。
+		# 沒有這個相鄰落點時便是跳躍，不檢查中間棋子；一步落點也沒有中途格。
+		var leg := Vector2i(signi(offset.x), 0) if ax > ay else Vector2i(0, signi(offset.y))
+		if leg != Vector2i.ZERO and moves.has(leg) and not _unit_at(from + leg).is_empty():
+			return false
+	return true
+
+func _gcd(a: int, b: int) -> int:
+	var x := a
+	var y := b
+	while y != 0:
+		var remainder := x % y
+		x = y
+		y = remainder
+	return maxi(1, x)
 
 func _is_bridge(x: int) -> bool:
 	return x in [1, 3, 5]
@@ -804,8 +1025,7 @@ func _screen_cell(logical_cell: Vector2i) -> Vector2i:
 
 func _client_card_slot(pos: Vector2) -> int:
 	for i in range(8):
-		@warning_ignore("integer_division")
-		var local_card := Rect2(100.0 + float(i % 4) * 177.5, _hand_y(1) + float(i / 4) * 82.0, CARD_W, CARD_H)
+		var local_card := Rect2(100.0 + float(i % 4) * 177.5, _hand_y(1) + float(i >> 2) * 82.0, CARD_W, CARD_H)
 		if local_card.has_point(pos): return i
 	return -1
 
@@ -849,8 +1069,8 @@ func _glyph(key: String) -> String:
 		"SkyLancer": return "翔"
 		"RiverWalker": return "水"
 		"Blinker": return "閃"
-		"FortressKing": return "壁"
-		"WarKing": return "戰"
+		"ShieldKing": return "衛"
+		"WarKing": return "暴"
 		"HealerKing": return "聖"
 		"PhantomKing": return "幻"
 		_: return "王"
@@ -897,12 +1117,32 @@ func receive_remote_click(pos: Vector2) -> void:
 	queue_redraw()
 
 func _make_snapshot() -> Dictionary:
-	return {"units":units,"players":players,"game_over":game_over,"winner":winner,"next_unit_id":next_unit_id,"replay_events":replay_events,"cursor_active":cursor_active,"cursor_cell":cursor_cell,"selected_card":selected_card,"selected_unit":selected_unit,"loadouts":SIDE_LOADOUTS,"loadout_counts":SIDE_LOADOUT_COUNTS,"damage_flashes":damage_flashes,"attacker_shakes":attacker_shakes,"king_choices":_king_choices()}
+	return {
+		"units": units,
+		"players": players,
+		"game_over": game_over,
+		"winner": winner,
+		"next_unit_id": next_unit_id,
+		"replay_events": replay_events,
+		"cursor_active": cursor_active,
+		"cursor_cell": cursor_cell,
+		"selected_card": selected_card,
+		"selected_unit": selected_unit,
+		"loadouts": SIDE_LOADOUTS,
+		"loadout_counts": SIDE_LOADOUT_COUNTS,
+		"damage_flashes": damage_flashes,
+		"attacker_shakes": attacker_shakes,
+		"active_stat_effects": active_stat_effects,
+		"king_choices": _king_choices()
+	}
 
 @rpc("authority", "unreliable")
 func receive_snapshot(state: Dictionary) -> void:
 	if Session.mode != "lan_client": return
 	units.clear()
+	active_stat_effects.clear()
+	for record in state.get("active_stat_effects", []):
+		if record is Dictionary: active_stat_effects.append(record)
 	for item in state.get("units", []):
 		units.append(item)
 	players.clear()
@@ -932,7 +1172,7 @@ func receive_snapshot(state: Dictionary) -> void:
 	attacker_shakes.clear()
 	for shake in state.get("attacker_shakes", []):
 		attacker_shakes.append(shake)
-	if game_over and not replay_saved:
+	if game_over and not replay_saved and Session.mode != "lan_client":
 		_save_match()
 	queue_redraw()
 
@@ -940,7 +1180,7 @@ func receive_snapshot(state: Dictionary) -> void:
 
 func _send_player_name() -> void:
 	if Session.mode == "lan_client" and multiplayer.multiplayer_peer != null:
-		rpc_id(1, "receive_player_name", Session.player_name, Session.decks[0].units, Session.decks[0].quantities, str(Session.decks[0].king))
+		rpc_id(1, "receive_player_name", Session.player_name, Session.decks[0]["units"], Session.decks[0]["quantities"], str(Session.decks[0]["king"]))
 
 @rpc("any_peer", "reliable")
 func receive_player_name(value: String, deck_units: Array, deck_quantities: Array, king_key: String) -> void:
@@ -993,17 +1233,52 @@ func _surrender(side: int) -> void:
 	_log("%s投降，%s獲勝" % ["藍方" if side == 0 else "紅方", "藍方" if winner == 0 else "紅方"], side)
 	queue_redraw()
 
+func _build_replay_data() -> Dictionary:
+	return {
+		"version": "1.0",
+		"date": Time.get_datetime_string_from_system(),
+		"mode": Session.mode,
+		"decks": [SIDE_LOADOUTS[0].duplicate(), SIDE_LOADOUTS[1].duplicate()],
+		"deck_quantities": [SIDE_LOADOUT_COUNTS[0].duplicate(), SIDE_LOADOUT_COUNTS[1].duplicate()],
+		"king_choices": _king_choices(),
+		"events": replay_events.duplicate(true),
+		"timeline": replay_timeline.duplicate(true),
+		"winner": winner,
+		"winner_name": players[winner]["name"] if winner >= 0 else "",
+		"player_names": [players[0].get("player_name", ""), players[1].get("player_name", "")]
+	}
+
 func _save_match() -> void:
-	if replay_saved: return
-	replay_saved = true
-	Session.save_replay({"version":"2.0","mode":Session.mode,"decks":SIDE_LOADOUTS,"deck_quantities":SIDE_LOADOUT_COUNTS,"king_choices":_king_choices(),"events":replay_events,"winner":winner,"winner_name":players[winner]["name"] if winner >= 0 else "","player_names":[players[0].get("player_name",""),players[1].get("player_name","")]})
+	if replay_saved:return
+	if Session.mode=="lan_client":return
+	_record_replay_frame()
+	replay_saved=true
+	var data:=_build_replay_data()
+	Session.save_replay(data)
+	if Session.mode=="lan_host" and multiplayer.multiplayer_peer!=null and multiplayer.get_peers().size()>0:
+		rpc("receive_final_replay",data)
+
+@rpc("authority","call_remote","reliable")
+func receive_final_replay(data:Dictionary)->void:
+	if Session.mode!="lan_client":return
+	Session.save_replay(data)
+	replay_saved=true
 
 func _log(message: String, side: int = -1) -> void:
 	var who := side if side >= 0 else last_input_side
 	var label := "藍方" if who == 0 else "紅方"
 	print("[%s] %s" % [label, message])
-	replay_events.append({"time": snappedf(replay_clock, 0.1), "side": who, "text": message, "energy": [float(players[0].get("energy",0)), float(players[1].get("energy",0))] if players.size()==2 else []})
-	if game_over: _save_match()
+	replay_events.append({
+		"time": snappedf(replay_clock, 0.1),
+		"side": who,
+		"text": message,
+		"energy": [
+			float(players[0].get("energy", 0)),
+			float(players[1].get("energy", 0))
+		] if players.size() == 2 else []
+	})
+	if Session.mode!="lan_client" and not replay_is_viewer: _record_replay_frame()
+	if game_over: call_deferred("_save_match")
 
 func _round_rect(rect: Rect2, color: Color, radius: float) -> void:
 	var style := StyleBoxFlat.new()
